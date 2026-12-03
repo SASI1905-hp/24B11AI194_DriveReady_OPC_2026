@@ -1,0 +1,491 @@
+from pathlib import Path
+import json, zipfile, textwrap
+
+out = Path("/mnt/data/FinRecon_AI_Day4")
+out.mkdir(exist_ok=True)
+
+cells = []
+
+def md(s):
+    cells.append({"cell_type":"markdown","metadata":{},"source":s.splitlines(True)})
+
+def code(s):
+    cells.append({"cell_type":"code","execution_count":None,"metadata":{},"outputs":[],"source":s.splitlines(True)})
+
+md("""# FinRecon AI – Day 4
+## Agent tools, structured output and Google Sheets
+
+**Use case:** Autonomous Invoice & Supplier Reconciliation Agent for small and mid-sized distributors or retail chains.
+
+Today FinRecon AI learns to:
+- Find supplier, invoice, purchase-order (PO) and goods-received-note (GRN) records.
+- Perform three-way matching: Invoice vs PO vs GRN.
+- Detect price, quantity, supplier and total discrepancies.
+- Extract an invoice review request into a validated Pydantic record.
+- Save a reconciliation **review case** to Google Sheets.
+
+**Important:** The records are fictional demo data. This notebook does not approve invoices, contact suppliers or make payments. A finance reviewer must inspect and approve every case.
+
+Run cells from top to bottom in Google Colab.
+""")
+md("""## Cell 1 – Install libraries and connect Groq
+
+Before running:
+1. Open **Colab → Secrets**.
+2. Add `GROQ_API_KEY` and enable notebook access.
+3. Authenticate your Google account when prompted so the notebook can create a review-case sheet.
+""")
+code("""!pip install -q langchain langchain-groq gspread pydantic
+
+import os
+from google.colab import userdata, auth
+
+api_key = userdata.get("GROQ_API_KEY")
+if not api_key:
+    raise ValueError("Please add GROQ_API_KEY in Colab Secrets.")
+os.environ["GROQ_API_KEY"] = api_key
+
+from langchain_groq import ChatGroq
+llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0.2, max_retries=3)
+
+# Google Sheets connection for human-review case records
+auth.authenticate_user()
+import gspread
+from google.auth import default
+creds, _ = default()
+gc = gspread.authorize(creds)
+
+SHEET_NAME = "FinRecon Invoice Review Cases"
+try:
+    sh = gc.open(SHEET_NAME)
+    print("Opened existing review sheet.")
+except gspread.SpreadsheetNotFound:
+    sh = gc.create(SHEET_NAME)
+    print("Created review sheet.")
+
+ws = sh.sheet1
+ws.update_title("Reconciliation Review Cases")
+headers = [
+    "case_id", "invoice_id", "supplier_id", "po_id", "grn_id",
+    "calculated_total", "declared_total", "discrepancy_count",
+    "discrepancy_codes", "status", "approval_status"
+]
+if not ws.get_all_values():
+    ws.append_row(headers)
+
+print("FinRecon AI connected!")
+print("Google Sheet:", sh.url)
+""")
+md("""## Cell 2 – Demo records and Pydantic models
+
+The demo data represents the three documents used in three-way matching:
+- **Invoice:** what the supplier says the distributor owes.
+- **Purchase Order:** what the distributor agreed to buy.
+- **GRN:** what the warehouse says it actually received.
+
+`ReconciliationRequest` validates the invoice ID before a review case can be prepared. All values below are fictional.
+""")
+code("""from typing import Optional
+from pydantic import BaseModel, Field
+
+SUPPLIERS = [
+    {"supplier_id": "SUP001", "name": "Sri Lakshmi Wholesale", "status": "active"},
+    {"supplier_id": "SUP002", "name": "Metro Foods Distributors", "status": "active"},
+]
+
+PURCHASE_ORDERS = [
+    {"po_id": "PO-1001", "supplier_id": "SUP001", "currency": "INR",
+     "items": [
+         {"item_code": "RICE-01", "description": "Rice", "quantity": 100,
+          "unit": "kg", "unit_price": 50.0, "tax_rate": 5.0},
+         {"item_code": "OIL-01", "description": "Cooking oil", "quantity": 20,
+          "unit": "litre", "unit_price": 120.0, "tax_rate": 5.0},
+     ]},
+    {"po_id": "PO-1002", "supplier_id": "SUP002", "currency": "INR",
+     "items": [
+         {"item_code": "SUGAR-01", "description": "Sugar", "quantity": 50,
+          "unit": "kg", "unit_price": 42.0, "tax_rate": 5.0},
+     ]},
+]
+
+GRNS = [
+    {"grn_id": "GRN-1001", "po_id": "PO-1001",
+     "items": [
+         {"item_code": "RICE-01", "quantity": 100, "unit": "kg"},
+         {"item_code": "OIL-01", "quantity": 18, "unit": "litre"},
+     ]},
+    {"grn_id": "GRN-1002", "po_id": "PO-1002",
+     "items": [{"item_code": "SUGAR-01", "quantity": 50, "unit": "kg"}]},
+]
+
+INVOICES = [
+    {"invoice_id": "INV-1001", "supplier_id": "SUP001", "po_id": "PO-1001",
+     "currency": "INR",
+     "items": [
+         {"item_code": "RICE-01", "quantity": 100, "unit_price": 50.0, "tax_rate": 5.0},
+         {"item_code": "OIL-01", "quantity": 18, "unit_price": 120.0, "tax_rate": 5.0},
+     ], "declared_total": 7644.0},
+    {"invoice_id": "INV-1002", "supplier_id": "SUP001", "po_id": "PO-1001",
+     "currency": "INR",
+     "items": [
+         {"item_code": "RICE-01", "quantity": 120, "unit_price": 55.0, "tax_rate": 5.0},
+         {"item_code": "OIL-01", "quantity": 20, "unit_price": 120.0, "tax_rate": 5.0},
+     ], "declared_total": 8190.0},
+]
+
+class ReconciliationRequest(BaseModel):
+    invoice_id: str = Field(pattern=r"^INV-\\d{4}$")
+    requested_by: str = Field(default="Not provided")
+    notes: Optional[str] = None
+
+print("Loaded:", len(SUPPLIERS), "suppliers,", len(INVOICES), "invoices,",
+      len(PURCHASE_ORDERS), "POs and", len(GRNS), "GRNs.")
+""")
+md("""## Cell 3 – Create FinRecon tools
+
+Each `@tool` performs one bounded task:
+- `find_supplier`: find supplier records.
+- `lookup_invoice`: retrieve an invoice.
+- `lookup_purchase_order`: retrieve its PO.
+- `lookup_grn`: retrieve its receipt record.
+- `reconcile_invoice`: deterministic three-way matching.
+- `save_review_case`: write a review record to Google Sheets.
+
+The LLM selects tools and explains results. Python performs all financial comparisons.
+""")
+code("""from langchain.tools import tool
+import uuid
+import json
+
+def find_supplier_records(query):
+    q = query.lower().strip()
+    return [s for s in SUPPLIERS
+            if q in s["supplier_id"].lower() or q in s["name"].lower()]
+
+def get_invoice_record(invoice_id):
+    return next((x for x in INVOICES if x["invoice_id"] == invoice_id.upper()), None)
+
+def get_po_record(po_id):
+    return next((x for x in PURCHASE_ORDERS if x["po_id"] == po_id.upper()), None)
+
+def get_grn_record(po_id):
+    return next((x for x in GRNS if x["po_id"] == po_id.upper()), None)
+
+def calculate_total(invoice):
+    total = 0.0
+    for item in invoice["items"]:
+        subtotal = item["quantity"] * item["unit_price"]
+        total += subtotal + subtotal * item.get("tax_rate", 0) / 100
+    return round(total, 2)
+
+@tool
+def find_supplier(query: str) -> str:
+    \\"\\"\\"Find a demo supplier using supplier ID or supplier name.\\"\\"\\"
+    matches = find_supplier_records(query)
+    return json.dumps(matches) if matches else "No matching supplier in demo records."
+
+@tool
+def lookup_invoice(invoice_id: str) -> str:
+    \\"\\"\\"Look up an invoice such as INV-1001 or INV-1002.\\"\\"\\"
+    record = get_invoice_record(invoice_id)
+    return json.dumps(record) if record else "Invoice not found in demo records."
+
+@tool
+def lookup_purchase_order(po_id: str) -> str:
+    \\"\\"\\"Look up a purchase order such as PO-1001.\\"\\"\\"
+    record = get_po_record(po_id)
+    return json.dumps(record) if record else "Purchase order not found."
+
+@tool
+def lookup_grn(po_id: str) -> str:
+    \\"\\"\\"Find the goods-received note associated with a PO such as PO-1001.\\"\\"\\"
+    record = get_grn_record(po_id)
+    return json.dumps(record) if record else "GRN not found for this PO."
+
+@tool
+def reconcile_invoice(invoice_id: str) -> str:
+    \\"\\"\\"Compare an invoice with its PO and GRN; report discrepancies. Never approves payment.\\"\\"\\"
+    invoice = get_invoice_record(invoice_id)
+    if not invoice:
+        return "Invoice not found."
+    po = get_po_record(invoice["po_id"])
+    grn = get_grn_record(invoice["po_id"])
+    if not po:
+        return "Related purchase order not found. Manual review required."
+
+    issues = []
+    supplier = next((s for s in SUPPLIERS
+                     if s["supplier_id"] == invoice["supplier_id"]), None)
+    if not supplier:
+        issues.append({"code": "SUPPLIER_NOT_FOUND"})
+    if invoice["supplier_id"] != po["supplier_id"]:
+        issues.append({"code": "SUPPLIER_MISMATCH"})
+
+    po_items = {x["item_code"]: x for x in po["items"]}
+    grn_items = {x["item_code"]: x for x in grn["items"]} if grn else {}
+
+    for line in invoice["items"]:
+        code = line["item_code"]
+        ordered = po_items.get(code)
+        received = grn_items.get(code)
+        if not ordered:
+            issues.append({"code": "UNORDERED_ITEM", "item_code": code})
+            continue
+        if abs(line["unit_price"] - ordered["unit_price"]) > 0.01:
+            issues.append({"code": "PRICE_MISMATCH", "item_code": code,
+                           "po_price": ordered["unit_price"],
+                           "invoice_price": line["unit_price"]})
+        if line["quantity"] > ordered["quantity"]:
+            issues.append({"code": "INVOICE_EXCEEDS_PO", "item_code": code,
+                           "po_quantity": ordered["quantity"],
+                           "invoice_quantity": line["quantity"]})
+        if not received:
+            issues.append({"code": "NO_GRN_ITEM", "item_code": code})
+        elif line["quantity"] > received["quantity"]:
+            issues.append({"code": "INVOICE_EXCEEDS_RECEIPT", "item_code": code,
+                           "received_quantity": received["quantity"],
+                           "invoice_quantity": line["quantity"]})
+
+    calculated = calculate_total(invoice)
+    if abs(calculated - invoice["declared_total"]) > 0.01:
+        issues.append({"code": "TOTAL_MISMATCH",
+                       "calculated": calculated, "declared": invoice["declared_total"]})
+
+    result = {
+        "invoice_id": invoice_id,
+        "supplier": supplier["name"] if supplier else "Unknown",
+        "po_id": po["po_id"], "grn_id": grn["grn_id"] if grn else None,
+        "calculated_total": calculated, "declared_total": invoice["declared_total"],
+        "currency": invoice["currency"],
+        "status": "MATCHED" if not issues else "DISCREPANCY_FOUND",
+        "discrepancies": issues,
+        "approval_status": "PENDING_HUMAN_REVIEW",
+        "payment_status": "NOT_PAID"
+    }
+    return json.dumps(result)
+
+@tool
+def save_review_case(invoice_id: str, requested_by: str = "Not provided") -> str:
+    \\"\\"\\"Save a reconciliation result as a review case. This is not invoice approval or payment.\\"\\"\\"
+    try:
+        request = ReconciliationRequest(invoice_id=invoice_id.upper(),
+                                        requested_by=requested_by)
+    except Exception as exc:
+        return f"Invalid review request: {exc}"
+
+    invoice = get_invoice_record(request.invoice_id)
+    if not invoice:
+        return "Invoice not found. No case saved."
+    result = json.loads(reconcile_invoice.invoke({"invoice_id": request.invoice_id}))
+    case_id = "CASE-" + uuid.uuid4().hex[:8].upper()
+    codes = ", ".join(x.get("code", "UNKNOWN") for x in result["discrepancies"])
+    ws.append_row([
+        case_id, request.invoice_id, invoice["supplier_id"], invoice["po_id"],
+        result.get("grn_id") or "", result["calculated_total"],
+        result["declared_total"], len(result["discrepancies"]), codes,
+        result["status"], "PENDING_HUMAN_REVIEW"
+    ])
+    return (f"Review case {case_id} saved for {request.invoice_id}. "
+            "It is pending human review. No approval or payment was made.")
+
+print("FinRecon tools are ready.")
+""")
+md("""## Cell 4 – Structured output: convert a message into a validated request
+
+The model extracts an invoice ID and requester name from ordinary language. Pydantic validates the invoice ID before it is used.
+
+This step does not decide whether the invoice is correct; reconciliation is handled by deterministic Python tools.
+""")
+code("""extractor = llm.with_structured_output(ReconciliationRequest)
+
+message = "Please reconcile invoice INV-1002. Requested by Ravi."
+
+try:
+    request = extractor.invoke(message)
+    print(request)
+    print("Invoice:", request.invoice_id)
+    print("Requested by:", request.requested_by)
+except Exception as e:
+    print("Could not extract a valid request:", e)
+""")
+md("""## Cell 5 – Create the FinRecon agent
+
+The agent chooses tools based on the finance user's question.
+
+Safety rules:
+- Use Python tools for records and calculations.
+- Never invent missing PO, GRN, supplier or invoice data.
+- Save a review case only when the user explicitly requests it.
+- A saved Google Sheets row is a review record, not approval.
+- Never authorize or initiate payment.
+""")
+code("""from langchain.agents import create_agent
+
+SYSTEM = \\"\\"\\"ROLE:
+You are FinRecon AI, an invoice and supplier reconciliation assistant for distributors.
+
+DEMO DATA:
+All suppliers, invoices, POs and GRNs are fictional examples.
+
+TOOLS:
+- find_supplier: search supplier records.
+- lookup_invoice: retrieve invoice details.
+- lookup_purchase_order: retrieve PO details.
+- lookup_grn: retrieve receipt details.
+- reconcile_invoice: compare invoice, PO and GRN using Python rules.
+- save_review_case: write a review case to Google Sheets only when explicitly requested.
+
+RULES:
+1. Never invent supplier names, invoice values, prices, quantities or receipts.
+2. Explain discrepancy results returned by the tool; do not alter calculations.
+3. Mention that demo data is fictional.
+4. Ask for an invoice ID if it is missing.
+5. Do not save a review case unless the user clearly asks.
+6. A saved case is PENDING_HUMAN_REVIEW; it is not approval.
+7. Never claim an invoice was approved, paid or sent to a supplier.
+8. Reply in Telugu if the user asks in Telugu.
+\\"\\"\\"
+
+agent = create_agent(
+    model=llm,
+    tools=[find_supplier, lookup_invoice, lookup_purchase_order,
+           lookup_grn, reconcile_invoice, save_review_case],
+    system_prompt=SYSTEM
+)
+
+history = []
+
+def chat(message: str) -> str:
+    global history
+    if not message.strip():
+        return "Please enter a message."
+    try:
+        result = agent.invoke({"messages": history + [{"role": "user", "content": message}]})
+        history = result["messages"]
+        last = history[-1]
+        return last.content if hasattr(last, "content") else str(last)
+    except Exception as e:
+        print("Agent error:", e)
+        return "FinRecon AI is temporarily unavailable. Please try again."
+
+print("FinRecon AI Day 4 is ready!")
+""")
+md("""## Cell 6 – Test FinRecon AI
+
+Run the lookup and reconciliation questions first. These do not write to Google Sheets.
+""")
+code("""print(chat("Find supplier SUP001."))
+print("\\\\n" + "-" * 60 + "\\\\n")
+print(chat("Show invoice INV-1001."))
+print("\\\\n" + "-" * 60 + "\\\\n")
+print(chat("Reconcile invoice INV-1002 and explain the discrepancies."))
+print("\\\\n" + "-" * 60 + "\\\\n")
+print(chat("Show the purchase order PO-1001 and its goods received note."))
+""")
+md("""### Optional – Save a review case
+
+This writes a row to your Google Sheet. It does not approve or pay the invoice. Only run this if you want to test the sheet-writing tool.
+""")
+code("""print(chat(
+    "Save a reconciliation review case for invoice INV-1002. Requested by Ravi."
+))
+print("Open the Google Sheet and confirm the case is marked PENDING_HUMAN_REVIEW.")
+""")
+md("""## Cell 7 – Read the agent trace
+
+The trace helps you inspect user messages, tool calls, tool results and final answers. Use it to verify that the agent actually called the appropriate tools.
+""")
+code("""for message in history:
+    try:
+        message.pretty_print()
+    except Exception:
+        print(message)
+""")
+md("""## Try these questions
+
+1. `Find supplier SUP001.`
+2. `Show invoice INV-1001.`
+3. `Reconcile invoice INV-1001.`
+4. `Reconcile invoice INV-1002 and explain every discrepancy.`
+5. `Show purchase order PO-1001.`
+6. `Show the GRN for PO-1001.`
+7. `Save a review case for invoice INV-1002.`
+8. `Reconcile invoice INV-9999.` – test missing invoice handling.
+
+## Day 4 summary
+
+| Concept | FinRecon AI example |
+|---|---|
+| Tools | Supplier, invoice, PO, GRN lookup; reconciliation; review-case saving |
+| Function calling | Agent chooses a tool; Python executes it |
+| `@tool` | Converts Python functions into agent tools |
+| `create_agent` | Connects Groq model, tools and system prompt |
+| Pydantic | Validates review request fields |
+| Three-way matching | Compares invoice, PO and GRN |
+| Google Sheets | Stores a review case for human inspection |
+| Trace | Shows tool calls and results |
+
+## Your practice
+
+- Add another supplier, PO, GRN and invoice.
+- Add a duplicate-invoice check.
+- Add a tolerance rule for small price differences.
+- Test an invoice quantity larger than the received quantity.
+- Save a review case and inspect the sheet row.
+
+**Before real use:** Add PDF/OCR ingestion, database persistence, role-based access, audit logging, duplicate detection, company-specific tax and tolerance rules, and a controlled human approval workflow. Never connect payment execution without strict authorization and controls.
+""")
+
+nb = {
+    "cells": cells,
+    "metadata": {
+        "colab": {"name": "FinRecon_AI_Day4.ipynb", "provenance": []},
+        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        "language_info": {"name": "python"}
+    },
+    "nbformat": 4,
+    "nbformat_minor": 5
+}
+ipynb_path = out / "FinRecon_AI_Day4.ipynb"
+ipynb_path.write_text(json.dumps(nb, indent=2), encoding="utf-8")
+
+py_path = out / "FinRecon_AI_Day4.py"
+py_cells = [c for c in cells if c["cell_type"] == "code"]
+py_text = "\n\n".join("".join(c["source"]) for c in py_cells)
+py_path.write_text(py_text, encoding="utf-8")
+
+readme = """# FinRecon AI – Day 4
+
+A Day 4 adaptation of the uploaded VendorChef AI notebook for the use case:
+**Autonomous Invoice & Supplier Reconciliation Agent**.
+
+## Files
+- `FinRecon_AI_Day4.ipynb` – Google Colab notebook with explanations and code cells.
+- `FinRecon_AI_Day4.py` – Python code version.
+
+## Run
+1. Open the `.ipynb` file in Google Colab.
+2. Add `GROQ_API_KEY` in Colab Secrets and enable notebook access.
+3. Run cells from top to bottom.
+4. Authenticate Google when prompted to create/open the review-case spreadsheet.
+5. If `openai/gpt-oss-20b` is unavailable for your Groq account, replace it with a model currently enabled in your account.
+
+## Demo IDs
+- Suppliers: `SUP001`, `SUP002`
+- Invoices: `INV-1001` (clean example), `INV-1002` (intentional discrepancies)
+- POs: `PO-1001`, `PO-1002`
+- GRNs: `GRN-1001`, `GRN-1002`
+
+## Safety and limitations
+All records are fictional and stored in Python lists. The notebook performs deterministic demo matching and can save a review case to Google Sheets. It does not ingest PDF files, connect to an ERP/accounting database, contact suppliers, approve invoices or make payments. A human finance reviewer must make the approval decision.
+
+The example's matching logic is deliberately introductory. Production use requires company-specific rules for taxes, freight, discounts, rounding, partial receipts, multiple GRNs, unit conversions, duplicate invoices, currency conversion and acceptable tolerances.
+"""
+(out / "README.md").write_text(readme, encoding="utf-8")
+
+zip_path = Path("/mnt/data/FinRecon_AI_Day4.zip")
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    for f in [ipynb_path, py_path, out / "README.md"]:
+        z.write(f, arcname=f.name)
+
+print("Created notebook, Python file, README, and ZIP.")
