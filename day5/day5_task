@@ -1,0 +1,664 @@
+import json, zipfile
+from pathlib import Path
+
+out = Path("/mnt/data/FinRecon_AI_Day5")
+out.mkdir(parents=True, exist_ok=True)
+
+cells = []
+def md(s):
+    cells.append({"cell_type":"markdown","metadata":{},"source":s.splitlines(True)})
+def code(s):
+    cells.append({"cell_type":"code","execution_count":None,"metadata":{},"outputs":[],"source":s.splitlines(True)})
+
+md("""# FinRecon AI – Day 5
+## Conversation memory and RAG (invoice & reconciliation knowledge assistant)
+
+**Use case:** Autonomous Invoice & Supplier Reconciliation Agent for small and mid-sized distributors or retail chains  
+**Environment:** Google Colab  
+**LLM:** Groq (`openai/gpt-oss-20b`)  
+**Framework:** LangChain / LangGraph  
+**Vector database:** ChromaDB
+
+### Today's task
+Upgrade FinRecon AI so it can:
+1. Remember each finance user's conversation separately using `thread_id`.
+2. Search invoice-processing and reconciliation policies instead of guessing rules.
+3. Retrieve relevant knowledge chunks and produce grounded answers.
+4. Combine conversation memory, invoice tools and RAG in one agent.
+5. Optionally ingest an approved invoice SOP or supplier agreement PDF.
+
+**Safety:** All sample data and policy notes are fictional learning examples. This notebook does not approve invoices, contact suppliers or make payments. All reconciliation cases require human review.
+
+Run cells from top to bottom.
+""")
+md("""## Cell 1 – Install libraries and connect Groq
+
+In Google Colab, add `GROQ_API_KEY` in Secrets and enable notebook access. The Chroma default embedding function may download a small model on first run.
+""")
+code("""!pip install -q langchain langchain-groq langgraph chromadb pydantic pymupdf
+
+from google.colab import userdata
+import os
+
+api_key = userdata.get("GROQ_API_KEY")
+if not api_key:
+    raise ValueError("Add GROQ_API_KEY in Colab Secrets and enable notebook access.")
+
+os.environ["GROQ_API_KEY"] = api_key
+
+from langchain_groq import ChatGroq
+llm = ChatGroq(
+    model="openai/gpt-oss-20b",
+    temperature=0.2,
+    max_retries=3
+)
+print("Groq model connected!")
+""")
+md("""## Cell 2 – FinRecon demo business records
+
+These are fictional records. Supplier/invoice/PO/GRN records answer questions about specific transactions. RAG documents in the next cell answer process and policy questions. Keeping transactional data separate from policy knowledge prevents the agent from treating a general policy note as proof about a particular invoice.
+""")
+code("""SUPPLIERS = [
+    {"supplier_id": "SUP001", "name": "Sri Lakshmi Wholesale", "status": "active"},
+    {"supplier_id": "SUP002", "name": "Metro Foods Distributors", "status": "active"},
+]
+
+PURCHASE_ORDERS = [
+    {"po_id": "PO-1001", "supplier_id": "SUP001", "currency": "INR",
+     "items": [
+         {"item_code": "RICE-01", "description": "Rice", "quantity": 100,
+          "unit": "kg", "unit_price": 50.0, "tax_rate": 5.0},
+         {"item_code": "OIL-01", "description": "Cooking oil", "quantity": 20,
+          "unit": "litre", "unit_price": 120.0, "tax_rate": 5.0}
+     ]},
+    {"po_id": "PO-1002", "supplier_id": "SUP002", "currency": "INR",
+     "items": [
+         {"item_code": "SUGAR-01", "description": "Sugar", "quantity": 50,
+          "unit": "kg", "unit_price": 42.0, "tax_rate": 5.0}
+     ]}
+]
+
+GRNS = [
+    {"grn_id": "GRN-1001", "po_id": "PO-1001",
+     "items": [
+         {"item_code": "RICE-01", "quantity": 100, "unit": "kg"},
+         {"item_code": "OIL-01", "quantity": 18, "unit": "litre"}
+     ]},
+    {"grn_id": "GRN-1002", "po_id": "PO-1002",
+     "items": [{"item_code": "SUGAR-01", "quantity": 50, "unit": "kg"}]}
+]
+
+INVOICES = [
+    {"invoice_id": "INV-1001", "supplier_id": "SUP001", "po_id": "PO-1001",
+     "currency": "INR",
+     "items": [
+         {"item_code": "RICE-01", "quantity": 100, "unit_price": 50.0, "tax_rate": 5.0},
+         {"item_code": "OIL-01", "quantity": 18, "unit_price": 120.0, "tax_rate": 5.0}
+     ], "declared_total": 7644.0},
+    {"invoice_id": "INV-1002", "supplier_id": "SUP001", "po_id": "PO-1001",
+     "currency": "INR",
+     "items": [
+         {"item_code": "RICE-01", "quantity": 120, "unit_price": 55.0, "tax_rate": 5.0},
+         {"item_code": "OIL-01", "quantity": 20, "unit_price": 120.0, "tax_rate": 5.0}
+     ], "declared_total": 8190.0}
+]
+
+print("Loaded:", len(SUPPLIERS), "suppliers,", len(INVOICES), "invoices,",
+      len(PURCHASE_ORDERS), "POs and", len(GRNS), "GRNs.")
+""")
+md("""## Cell 3 – Create FinRecon knowledge documents
+
+These notes form a small fictional finance-process knowledge base. They describe general procedures; they do not establish the truth of any invoice transaction.
+
+Replace these notes with your organization's approved SOPs, invoice policy, tax procedure, supplier onboarding checklist and exception-handling rules. Do not upload confidential documents unless authorized.
+""")
+code("""FINRECON_KNOWLEDGE = [
+    {
+        "id": "three_way_matching",
+        "topic": "Three-way invoice matching",
+        "text": "Three-way matching procedure: Compare the supplier invoice with the approved purchase order and the goods received note. Check supplier identity, item codes, quantities, unit prices, currency, taxes and totals. Investigate differences before an invoice is considered ready for approval. A match result from an automated tool is not payment authorization."
+    },
+    {
+        "id": "invoice_approval",
+        "topic": "Invoice approval",
+        "text": "Invoice approval policy: Every invoice must be reviewed by an authorized finance employee or manager according to the organization's approval limits. An AI assistant may collect evidence, calculate comparisons and prepare a review case, but it must not approve an invoice or represent that approval has occurred."
+    },
+    {
+        "id": "quantity_discrepancy",
+        "topic": "Quantity discrepancy",
+        "text": "Quantity discrepancy procedure: If the invoiced quantity exceeds the quantity on the purchase order or the quantity recorded as received, flag the difference. Check the purchase order, all relevant goods received notes, delivery records and any approved change order. Do not assume that the excess quantity was delivered or accepted."
+    },
+    {
+        "id": "price_discrepancy",
+        "topic": "Price discrepancy",
+        "text": "Price discrepancy procedure: Compare the invoice unit price with the approved purchase order price and any documented amendment. Record the expected price, billed price, affected item and supporting document. Do not silently overwrite either price. Escalate unresolved differences to an authorized reviewer."
+    },
+    {
+        "id": "supplier_verification",
+        "topic": "Supplier verification",
+        "text": "Supplier verification checklist: Before onboarding or changing supplier details, verify legal business identity, tax registration where applicable, authorized contact information and bank-account changes using the organization's approved independent verification process. Never treat fictional demo records as verified supplier credentials."
+    },
+    {
+        "id": "duplicate_invoice",
+        "topic": "Duplicate invoice checks",
+        "text": "Duplicate invoice procedure: Before processing, search for an existing invoice using supplier identity, invoice number, invoice date, currency and amount. Similar values should be treated as a possible duplicate requiring review, not automatically deleted or rejected. Record the matching evidence for a finance reviewer."
+    },
+    {
+        "id": "missing_documents",
+        "topic": "Missing supporting documents",
+        "text": "Missing document procedure: If the purchase order, goods received note, invoice attachment or required approval evidence is unavailable, mark the case as incomplete and request the missing evidence. Do not infer that goods were received or that a purchase was authorized."
+    },
+    {
+        "id": "payment_safety",
+        "topic": "Payment restrictions",
+        "text": "Payment control: Reconciliation and case preparation are separate from payment execution. Payment requires the organization's authorized approval workflow and independent controls. The FinRecon learning assistant must never initiate, schedule, confirm or claim to have made a payment."
+    },
+    {
+        "id": "demo_data_limits",
+        "topic": "Demo data limitations",
+        "text": "Data limitation: Supplier names, invoice IDs, purchase orders, goods received notes, prices, quantities and policies in this learning notebook are fictional examples. They are not live accounting records, verified supplier details, legal advice or an organization's approved policy."
+    }
+]
+
+print("Knowledge documents:", len(FINRECON_KNOWLEDGE))
+""")
+md("""## Cell 4 – Create the ChromaDB vector collection
+
+RAG indexing has three steps:
+1. Prepare useful document chunks.
+2. Convert each chunk into an embedding (a numerical representation of meaning).
+3. Store text, embeddings and metadata in ChromaDB.
+
+Each short policy note is already one topic-sized chunk in this teaching example.
+""")
+code("""import chromadb
+
+chroma_client = chromadb.Client()
+collection = chroma_client.get_or_create_collection(
+    name="finrecon_invoice_knowledge"
+)
+
+collection.upsert(
+    ids=[item["id"] for item in FINRECON_KNOWLEDGE],
+    documents=[item["text"] for item in FINRECON_KNOWLEDGE],
+    metadatas=[{"topic": item["topic"], "source": "built_in_demo_policy"}
+               for item in FINRECON_KNOWLEDGE]
+)
+
+print("Documents indexed:", collection.count())
+""")
+md("""## Cell 5 – Retrieve relevant policy knowledge
+
+ChromaDB searches for the policy chunks closest in meaning to the user's question. Retrieval returns source text; the Groq model uses that retrieved text to formulate an answer in a later step.
+""")
+code("""def retrieve_finrecon_knowledge(question: str, top_k: int = 3):
+    if collection.count() == 0:
+        return []
+
+    results = collection.query(
+        query_texts=[question],
+        n_results=min(top_k, collection.count())
+    )
+
+    documents = results.get("documents", [[]])[0]
+    metadatas = results.get("metadatas", [[]])[0]
+    distances = results.get("distances", [[]])[0]
+
+    matches = []
+    for doc, metadata, distance in zip(documents, metadatas, distances):
+        matches.append({
+            "topic": metadata.get("topic", "Unknown"),
+            "source": metadata.get("source", "Unknown"),
+            "text": doc,
+            "distance": round(float(distance), 4)
+        })
+    return matches
+
+test_results = retrieve_finrecon_knowledge(
+    "What should finance staff do if the invoice quantity is higher than goods received?"
+)
+for item in test_results:
+    print(item["topic"], "->", item["text"], "\\n")
+""")
+md("""## Cell 6 – Create invoice, supplier, PO, GRN and reconciliation tools
+
+Transactional tools answer questions about the fictional records. Python performs calculations and matching. The LLM must not invent or change their results.
+""")
+code("""from langchain.tools import tool
+import json
+
+def supplier_record(query):
+    q = query.lower().strip()
+    return [s for s in SUPPLIERS
+            if q in s["supplier_id"].lower() or q in s["name"].lower()]
+
+def invoice_record(invoice_id):
+    return next((x for x in INVOICES
+                 if x["invoice_id"].lower() == invoice_id.lower()), None)
+
+def po_record(po_id):
+    return next((x for x in PURCHASE_ORDERS
+                 if x["po_id"].lower() == po_id.lower()), None)
+
+def grn_record(po_id):
+    return next((x for x in GRNS if x["po_id"].lower() == po_id.lower()), None)
+
+def invoice_total(invoice):
+    total = 0.0
+    for item in invoice["items"]:
+        subtotal = item["quantity"] * item["unit_price"]
+        total += subtotal + subtotal * item.get("tax_rate", 0) / 100
+    return round(total, 2)
+
+@tool
+def find_supplier(query: str) -> str:
+    \\"\\"\\"Find a fictional supplier by supplier ID or supplier name.\\"\\"\\"
+    matches = supplier_record(query)
+    return json.dumps(matches) if matches else "No supplier found in demo records."
+
+@tool
+def lookup_invoice(invoice_id: str) -> str:
+    \\"\\"\\"Look up invoice details using an ID such as INV-1001.\\"\\"\\"
+    record = invoice_record(invoice_id)
+    return json.dumps(record) if record else "Invoice not found in demo records."
+
+@tool
+def lookup_purchase_order(po_id: str) -> str:
+    \\"\\"\\"Look up a purchase order such as PO-1001.\\"\\"\\"
+    record = po_record(po_id)
+    return json.dumps(record) if record else "Purchase order not found."
+
+@tool
+def lookup_goods_received_note(po_id: str) -> str:
+    \\"\\"\\"Find the goods received note linked to a PO such as PO-1001.\\"\\"\\"
+    record = grn_record(po_id)
+    return json.dumps(record) if record else "No GRN found for this PO."
+
+@tool
+def reconcile_invoice(invoice_id: str) -> str:
+    \\"\\"\\"Compare an invoice against its PO and GRN. This tool never approves or pays an invoice.\\"\\"\\"
+    invoice = invoice_record(invoice_id)
+    if not invoice:
+        return "Invoice not found in demo records."
+
+    po = po_record(invoice["po_id"])
+    grn = grn_record(invoice["po_id"])
+    if not po:
+        return "Related PO is missing. Manual review is required."
+
+    issues = []
+    supplier = next((s for s in SUPPLIERS
+                     if s["supplier_id"] == invoice["supplier_id"]), None)
+
+    if supplier is None:
+        issues.append({"code": "SUPPLIER_NOT_FOUND"})
+    if invoice["supplier_id"] != po["supplier_id"]:
+        issues.append({"code": "SUPPLIER_MISMATCH"})
+    if invoice["currency"] != po["currency"]:
+        issues.append({"code": "CURRENCY_MISMATCH"})
+
+    po_items = {x["item_code"]: x for x in po["items"]}
+    grn_items = {x["item_code"]: x for x in grn["items"]} if grn else {}
+
+    for line in invoice["items"]:
+        item_code = line["item_code"]
+        ordered = po_items.get(item_code)
+        received = grn_items.get(item_code)
+
+        if ordered is None:
+            issues.append({"code": "UNORDERED_ITEM", "item_code": item_code})
+            continue
+
+        if abs(line["unit_price"] - ordered["unit_price"]) > 0.01:
+            issues.append({
+                "code": "PRICE_MISMATCH", "item_code": item_code,
+                "po_price": ordered["unit_price"],
+                "invoice_price": line["unit_price"]
+            })
+
+        if line["quantity"] > ordered["quantity"]:
+            issues.append({
+                "code": "INVOICE_EXCEEDS_PO", "item_code": item_code,
+                "ordered_quantity": ordered["quantity"],
+                "invoiced_quantity": line["quantity"]
+            })
+
+        if received is None:
+            issues.append({"code": "NO_GRN_ITEM", "item_code": item_code})
+        elif line["quantity"] > received["quantity"]:
+            issues.append({
+                "code": "INVOICE_EXCEEDS_RECEIPT", "item_code": item_code,
+                "received_quantity": received["quantity"],
+                "invoiced_quantity": line["quantity"]
+            })
+
+    calculated = invoice_total(invoice)
+    if abs(calculated - invoice["declared_total"]) > 0.01:
+        issues.append({
+            "code": "TOTAL_MISMATCH",
+            "calculated_total": calculated,
+            "declared_total": invoice["declared_total"]
+        })
+
+    result = {
+        "invoice_id": invoice_id,
+        "supplier": supplier["name"] if supplier else "Unknown",
+        "po_id": po["po_id"],
+        "grn_id": grn["grn_id"] if grn else None,
+        "currency": invoice["currency"],
+        "calculated_total": calculated,
+        "declared_total": invoice["declared_total"],
+        "status": "MATCHED" if not issues else "DISCREPANCY_FOUND",
+        "discrepancies": issues,
+        "approval_status": "PENDING_HUMAN_REVIEW",
+        "payment_status": "NOT_PAID"
+    }
+    return json.dumps(result)
+
+print("FinRecon transaction tools created.")
+""")
+md("""## Cell 7 – Make RAG available as an agent tool
+
+The agent uses `search_reconciliation_knowledge` for questions about procedures, approvals, duplicate checks, missing documents and discrepancy handling. It uses the transaction tools for specific invoice IDs and amounts.
+""")
+code("""@tool
+def search_reconciliation_knowledge(question: str) -> str:
+    \\"\\"\\"Search invoice matching, discrepancy, approval, duplicate-invoice and finance procedures. Use this for policy questions, not transaction-specific amounts.\\"\\"\\"
+    matches = retrieve_finrecon_knowledge(question, top_k=3)
+    if not matches:
+        return "No relevant policy document was found. Do not guess; ask the finance team."
+    return "\\\\n\\\\n".join(
+        f"TOPIC: {item['topic']}\\\\nSOURCE: {item['source']}\\\\nFACT: {item['text']}"
+        for item in matches
+    )
+
+print(search_reconciliation_knowledge.invoke({
+    "question": "What should happen before an invoice is approved?"
+}))
+""")
+md("""## Cell 8 – Create FinRecon AI with conversation memory
+
+Three kinds of memory are used:
+- **Conversation memory:** previous messages in the same `thread_id`.
+- **Business/transaction data:** supplier, invoice, PO and GRN records (fictional lists in this demo).
+- **Knowledge memory (RAG):** policy documents searched from ChromaDB.
+
+`InMemorySaver` keeps threads separate during the current Colab runtime. Restarting the runtime clears this temporary conversation memory.
+""")
+code("""from langchain.agents import create_agent
+from langgraph.checkpoint.memory import InMemorySaver
+
+SYSTEM = \\"\\"\\"
+ROLE:
+You are FinRecon AI, an invoice and supplier reconciliation assistant for distributors and retail chains.
+
+DATA SOURCES:
+- Use find_supplier for supplier records.
+- Use lookup_invoice for invoice details.
+- Use lookup_purchase_order for PO details.
+- Use lookup_goods_received_note for GRN details.
+- Use reconcile_invoice for deterministic three-way matching.
+- Use search_reconciliation_knowledge for policy and process questions.
+
+STRICT RULES:
+1. All records and policy notes in this notebook are fictional learning examples.
+2. Never invent supplier names, invoice values, prices, quantities, receipts or policies.
+3. For policy questions, use search_reconciliation_knowledge and ground the answer in retrieved text.
+4. If the retrieved policy does not answer the question, say you cannot confirm it.
+5. Use transaction tools for specific invoice, PO, GRN and supplier details.
+6. Explain reconciliation results without changing Python-calculated values.
+7. Keep each finance user's conversation separate by thread_id.
+8. Never approve invoices, initiate payments, contact suppliers or claim those actions occurred.
+9. All cases remain PENDING_HUMAN_REVIEW.
+10. Reply in Telugu if the user asks in Telugu.
+\\"\\"\\"
+
+memory = InMemorySaver()
+
+agent = create_agent(
+    model=llm,
+    tools=[
+        find_supplier,
+        lookup_invoice,
+        lookup_purchase_order,
+        lookup_goods_received_note,
+        reconcile_invoice,
+        search_reconciliation_knowledge
+    ],
+    system_prompt=SYSTEM,
+    checkpointer=memory
+)
+
+print("FinRecon AI Day 5 agent is ready!")
+""")
+md("""## Cell 9 – Chat using a separate thread_id
+
+Pass a stable `thread_id` for one finance user or one conversation. The checkpointer restores only the messages belonging to that thread.
+""")
+code("""def chat(thread_id: str, message: str) -> str:
+    if not message.strip():
+        return "Please enter a message."
+
+    config = {"configurable": {"thread_id": thread_id}}
+    result = agent.invoke(
+        {"messages": [{"role": "user", "content": message}]},
+        config=config
+    )
+    final_message = result["messages"][-1]
+    content = getattr(final_message, "content", str(final_message))
+    return content if isinstance(content, str) else str(content)
+
+print(chat("finance_user_ravi", "Hi, I am Ravi and I manage accounts for a distributor."))
+print("\\\\n--- Same thread: follow-up ---\\\\n")
+print(chat("finance_user_ravi", "Please remember that I am reviewing supplier invoices today."))
+""")
+md("""## Cell 10 – Test conversation memory and thread isolation
+
+The first thread represents Ravi. The second represents another finance user. Their conversation history must remain separate.
+""")
+code("""print("Ravi thread:")
+print(chat("finance_user_ravi", "I am investigating invoice INV-1002."))
+print(chat("finance_user_ravi", "Which invoice was I investigating?"))
+
+print("\\\\n" + "=" * 65 + "\\\\n")
+
+print("Another finance user's thread:")
+print(chat("finance_user_sravani", "I am investigating invoice INV-1001."))
+print(chat("finance_user_sravani", "Which invoice was I investigating?"))
+""")
+md("""## Cell 11 – Test RAG policy questions
+
+These questions should use retrieved knowledge rather than unsupported assumptions.
+""")
+code("""questions = [
+    "What is three-way matching?",
+    "What should we do if the billed quantity exceeds the quantity received?",
+    "Who can approve an invoice?",
+    "How should possible duplicate invoices be handled?",
+    "What should happen if the GRN is missing?",
+    "Can this demo guarantee that an invoice has been paid?"
+]
+
+for question in questions:
+    print("\\\\nQUESTION:", question)
+    print("ANSWER:", chat("finance_user_ravi", question))
+    print("-" * 65)
+""")
+md("""## Cell 12 – Test transaction tools and reconciliation
+
+The first invoice is designed as a clean example. The second contains intentional quantity and price differences. The Python reconciliation tool compares the invoice, PO and GRN.
+""")
+code("""tests = [
+    "Find supplier SUP001.",
+    "Show invoice INV-1001.",
+    "Show purchase order PO-1001.",
+    "Show the goods received note for PO-1001.",
+    "Reconcile invoice INV-1001.",
+    "Reconcile invoice INV-1002 and explain every discrepancy."
+]
+
+for question in tests:
+    print("\\\\nQUESTION:", question)
+    print("ANSWER:", chat("finance_user_ravi", question))
+    print("-" * 65)
+""")
+md("""## Cell 13 – Inspect the agent trace
+
+The trace shows messages and tool calls. Look for `search_reconciliation_knowledge` on policy questions and transaction tools on invoice-specific questions.
+""")
+code("""config = {"configurable": {"thread_id": "finance_user_ravi"}}
+state = agent.get_state(config)
+
+for message in state.values.get("messages", []):
+    try:
+        message.pretty_print()
+    except Exception:
+        print(message)
+""")
+md("""## Optional Cell 14 – Upload an approved invoice SOP or supplier policy PDF
+
+Run only when you have a relevant PDF and are authorized to use it. The example PDF extraction uses PyMuPDF and simple character-based chunks. Scanned PDFs may require OCR, which is not included here.
+""")
+code("""# Optional: run this cell only when you have an approved, relevant PDF.
+from google.colab import files
+import fitz
+
+uploaded = files.upload()
+pdf_path = next(iter(uploaded))
+
+def extract_pdf_text(path):
+    pages = []
+    with fitz.open(path) as pdf:
+        for page_number, page in enumerate(pdf, start=1):
+            page_text = page.get_text("text").strip()
+            if page_text:
+                pages.append(f"PAGE {page_number}\\\\n{page_text}")
+    return "\\\\n\\\\n".join(pages)
+
+pdf_text = extract_pdf_text(pdf_path)
+print("Extracted characters:", len(pdf_text))
+print(pdf_text[:1200])
+
+def split_text(text, chunk_size=800, overlap=120):
+    if overlap >= chunk_size:
+        raise ValueError("overlap must be smaller than chunk_size")
+    chunks = []
+    start = 0
+    while start < len(text):
+        part = text[start:start + chunk_size].strip()
+        if part:
+            chunks.append(part)
+        start += chunk_size - overlap
+    return chunks
+
+pdf_chunks = split_text(pdf_text)
+pdf_ids = [f"uploaded_finance_policy_{i}" for i in range(len(pdf_chunks))]
+
+if pdf_chunks:
+    collection.upsert(
+        ids=pdf_ids,
+        documents=pdf_chunks,
+        metadatas=[
+            {"topic": "Uploaded finance policy PDF", "source": pdf_path}
+            for _ in pdf_chunks
+        ]
+    )
+
+print("PDF chunks added:", len(pdf_chunks))
+""")
+md("""## Cell 15 – Ask questions after uploading a PDF
+
+The same RAG search function now searches the built-in sample policy notes and uploaded PDF chunks together.
+""")
+code("""# Replace this question with one answered by your uploaded policy PDF.
+question = "What does the uploaded finance policy say about invoice approval?"
+print(chat("finance_user_ravi", question))
+""")
+md("""## Day 5 summary
+
+| Concept | FinRecon AI example |
+|---|---|
+| Conversation memory | LangGraph `InMemorySaver` |
+| Thread isolation | `thread_id` per finance user/conversation |
+| Knowledge memory | Reconciliation SOP and policy documents |
+| Embeddings/vector search | ChromaDB |
+| RAG retrieval | `retrieve_finrecon_knowledge()` |
+| RAG agent tool | `search_reconciliation_knowledge()` |
+| Transaction tools | Supplier, invoice, PO, GRN lookup and reconciliation |
+| PDF ingestion | PyMuPDF extraction and chunking |
+| Agent trace | Inspect messages and tool calls |
+
+### Practice tasks
+1. Add a duplicate-invoice policy note and test retrieval.
+2. Add a company-specific approval threshold to a fictional policy document.
+3. Add another invoice with a missing GRN and test the reconciliation response.
+4. Upload an approved SOP PDF and ask questions that it explicitly answers.
+5. Use two different `thread_id` values and verify that their conversation histories do not mix.
+
+### Limitations before production
+This is a learning prototype. It uses in-memory transaction data, temporary conversation memory and a local in-memory Chroma collection. It does not provide durable multi-user storage, OCR for scanned documents, ERP integration, authentication, role-based access, tamper-evident audit logs or a production approval workflow. The simple matching logic must be expanded for partial receipts, multiple GRNs, tax rules, discounts, freight, rounding, currency conversion, unit conversion and organization-specific tolerances. Keep payment execution outside this agent and require authorized human controls.
+""")
+
+nb = {
+    "cells": cells,
+    "metadata": {
+        "colab": {"name": "FinRecon_AI_Day5.ipynb", "provenance": []},
+        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+        "language_info": {"name": "python"}
+    },
+    "nbformat": 4,
+    "nbformat_minor": 5
+}
+ipynb_path = out / "FinRecon_AI_Day5.ipynb"
+ipynb_path.write_text(json.dumps(nb, indent=2), encoding="utf-8")
+
+py_path = out / "FinRecon_AI_Day5.py"
+py_source = "\n\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
+py_path.write_text(py_source, encoding="utf-8")
+
+readme = """# FinRecon AI – Day 5
+
+A use-case adaptation of the uploaded `VendorChef_AI_Day5.ipynb`.
+
+## Project use case
+Autonomous Invoice & Supplier Reconciliation Agent for small and mid-sized distributors or retail chains.
+
+## Day 5 concepts
+- Groq LLM through LangChain
+- Supplier, invoice, PO and GRN tools
+- Three-way invoice matching
+- ChromaDB knowledge retrieval (RAG)
+- Invoice and procurement policy knowledge base
+- LangGraph `InMemorySaver` conversation memory
+- Separate conversation threads using `thread_id`
+- Optional PDF policy ingestion using PyMuPDF
+- Agent trace inspection
+
+## Run in Google Colab
+1. Open `FinRecon_AI_Day5.ipynb` in Google Colab.
+2. Add `GROQ_API_KEY` in Colab Secrets and enable notebook access.
+3. Run cells from top to bottom.
+4. ChromaDB's default embedding function may download a small embedding model on first use.
+5. Run the optional PDF cells only if you have an authorized invoice SOP or supplier policy PDF.
+
+## Demo IDs
+- Suppliers: `SUP001`, `SUP002`
+- Invoices: `INV-1001` (clean example), `INV-1002` (intentional discrepancies)
+- Purchase orders: `PO-1001`, `PO-1002`
+- GRNs: `GRN-1001`, `GRN-1002`
+
+## Important limitations
+All records and policies are fictional. Conversation memory and ChromaDB use in-memory storage in this notebook. It does not approve invoices, make payments, contact suppliers, connect to an ERP, or provide production-grade authentication, persistence, OCR or audit logging. All cases require human finance review.
+"""
+(out / "README.md").write_text(readme, encoding="utf-8")
+
+zip_path = Path("/mnt/data/FinRecon_AI_Day5.zip")
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+    for f in [ipynb_path, py_path, out / "README.md"]:
+        zf.write(f, arcname=f.name)
+
+print("Created:")
+print(ipynb_path)
+print(py_path)
+print(out / "README.md")
+print(zip_path)
