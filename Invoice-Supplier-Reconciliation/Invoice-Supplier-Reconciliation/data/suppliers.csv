@@ -1,0 +1,3 @@
+supplier_id,supplier_name,gstin,email,payment_terms
+SUP-001,ABC Wholesale,29ABCDE1234F1Z5,accounts@example.test,Net 30
+SUP-002,FreshMart Supplies,29FGHIJ5678K1Z2,finance@example.test,Net 15
